@@ -1,0 +1,9 @@
+{
+  "projects": {
+    "demo": {
+      "repository": "/absolute/path/to/your/project",
+      "instructions": ["AGENTS.md", "docs/WORKFLOW.md"],
+      "description": "예시 프로젝트"
+    }
+  }
+}
