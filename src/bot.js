@@ -9,6 +9,7 @@ import { createStore } from './state.js';
 import { publishDraft, reviewSnapshot } from './publish.js';
 import { reusableWorktree } from './workspaces.js';
 import { createProgressLog } from './progress.js';
+import { parseMentionRequest, projectCommandOptions, resolveProjectName } from './discord-input.js';
 
 for (const key of ['DISCORD_TOKEN', 'DISCORD_GUILD_ID', 'DISCORD_USER_ID']) {
   if (!process.env[key]) throw new Error(key + ' 설정이 필요합니다.');
@@ -16,7 +17,8 @@ for (const key of ['DISCORD_TOKEN', 'DISCORD_GUILD_ID', 'DISCORD_USER_ID']) {
 const projects = await loadProjects(process.env.PROJECTS_FILE || 'projects.local.json');
 const names = Object.keys(projects);
 if (!names.length || names.length > 25) throw new Error('프로젝트는 1~25개로 설정합니다.');
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const messageContentEnabled = process.env.DISCORD_MESSAGE_CONTENT === 'true';
+const client = new Client({ intents: [GatewayIntentBits.Guilds, ...(messageContentEnabled ? [GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] : [])] });
 const pending = new Map();
 const busy = new Set();
 const store = createStore(path.resolve('.state'));
@@ -40,12 +42,7 @@ client.once('clientReady', async () => {
   try {
     await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN).post(
       Routes.applicationGuildCommands(client.user.id, process.env.DISCORD_GUILD_ID),
-      { body: { name: 'project', description: '프로젝트에 질문하거나 수정안을 요청합니다', options: [
-        { name: 'name', description: '프로젝트', type: 3, required: true, choices: names.map(n => ({ name: n, value: n })) },
-        { name: 'request', description: '요청 내용', type: 3, required: true, max_length: 1500 },
-        { name: 'mode', description: '작업 방식', type: 3, choices: [
-          { name: '조사·설명', value: 'investigate' }, { name: '수정안 준비', value: 'change' }] },
-      ] } });
+      { body: { name: 'project', description: '프로젝트에 질문하거나 수정안을 요청합니다', options: projectCommandOptions(names) } });
     console.log('Discord 연결 완료');
   } catch (e) { console.error('명령 등록 실패:', e.message); }
 });
@@ -107,7 +104,9 @@ client.on('interactionCreate', async i => {
       return;
     }
     if (!i.isChatInputCommand() || i.commandName !== 'project') return;
-    const name = i.options.getString('name', true), request = i.options.getString('request', true);
+    const name = resolveProjectName(i.options.getString('name'), names);
+    const request = i.options.getString('request', true);
+    if (!name) { await i.reply({ content: '프로젝트를 선택해 주세요.', ephemeral: true }); return; }
     const project = projects[name];
     if (!project) return;
     const state = await store.load(key + ':' + name);
@@ -144,3 +143,38 @@ client.on('interactionCreate', async i => {
   } finally { if (locked) busy.delete(key); }
 });
 await client.login(process.env.DISCORD_TOKEN);
+
+
+if (messageContentEnabled) {
+  client.on('messageCreate', async (message) => {
+    if (!message.guildId || message.author.bot || !message.mentions.users.has(client.user.id)) return;
+    if (message.guildId !== process.env.DISCORD_GUILD_ID || message.author.id !== process.env.DISCORD_USER_ID) return;
+    const parsed = parseMentionRequest(message.content, client.user.id, names, process.env.DEFAULT_PROJECT || '');
+    if (!parsed) {
+      await message.reply({ content: '프로젝트가 여러 개입니다. `/project`에서 고르거나 `@봇이름 프로젝트명: 요청` 형식으로 보내 주세요.', allowedMentions: { parse: [], repliedUser: false } });
+      return;
+    }
+    let response;
+    const adapter = {
+      guildId: message.guildId, channelId: message.channelId, user: message.author,
+      commandName: 'project', replied: false, deferred: false,
+      isButton: () => false, isChatInputCommand: () => true,
+      options: { getString: (key, required = false) => {
+        const values = { name: parsed.name, request: parsed.request, mode: 'investigate' };
+        if (required && !values[key]) throw new Error('요청 내용이 비어 있습니다.');
+        return values[key] ?? null;
+      } },
+      async reply(payload) {
+        response = await message.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } });
+        this.replied = true;
+      },
+      async deferReply() {
+        response = await message.reply({ content: '요청을 확인했습니다.', allowedMentions: { parse: [], repliedUser: false } });
+        this.replied = true; this.deferred = true;
+      },
+      async editReply(payload) { return response.edit(typeof payload === 'string' ? { content: payload } : payload); },
+      async followUp(payload) { return message.channel.send({ ...payload, allowedMentions: { parse: [] } }); },
+    };
+    client.emit('interactionCreate', adapter);
+  });
+}

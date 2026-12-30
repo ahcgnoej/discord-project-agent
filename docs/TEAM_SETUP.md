@@ -10,7 +10,7 @@
 4. 이 도구를 설치하고 README에 따라 .env와 projects.local.json을 작성합니다. DISCORD_USER_ID에는 본인 Discord ID를 넣습니다.
 5. npm run check와 npm test를 실행한 뒤 npm start로 봇을 실행합니다.
 
-각자의 봇이 같은 서버에 있으면 /project 명령의 앱 이름을 확인합니다. 봇은 설정한 사용자 한 명의 요청만 처리합니다. 서버에서 답변을 볼 수 있는 사람은 일반 응답을 볼 수 있습니다. 대화 기록은 사용자·채널·프로젝트별로 로컬 .state에 저장합니다.
+각자의 봇이 같은 서버에 있으면 /project 명령의 앱 이름을 확인합니다. 바로 문장을 보내려면 Discord Developer Portal에서 Bot 설정의 Message Content Intent를 켜고 DISCORD_MESSAGE_CONTENT=true로 둡니다. 멘션 요청은 조사 모드로 실행됩니다. 수정안은 /project에서 요청합니다. 봇은 설정한 사용자 한 명의 요청만 처리합니다. 서버에서 답변을 볼 수 있는 사람은 일반 응답을 볼 수 있습니다. 대화 기록은 사용자·채널·프로젝트별로 로컬 .state에 저장합니다.
 
 ## 게시 권한
 
