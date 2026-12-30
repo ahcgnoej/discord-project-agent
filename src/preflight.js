@@ -35,6 +35,11 @@ export async function checkProject(project) {
 }
 
 export async function requireWorktreeInstructions(project) {
+  if (project.useLocalInstructions) {
+    const { readLocalRules } = await import('./config.js');
+    await readLocalRules(project);
+    return;
+  }
   const issues = await checkProject(project);
   if (issues.length) throw new Error(issues.join('\n'));
 }

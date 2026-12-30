@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node src/bot.js",
     "test": "node --test",
-    "check": "node src/check.js"
+    "check": "node src/check.js",
+    "profile": "node src/profile.js"
   },
   "dependencies": {
     "discord.js": "^14.29.0",

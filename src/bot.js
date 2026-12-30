@@ -3,8 +3,12 @@ import { Client, GatewayIntentBits, REST, Routes, ActionRowBuilder, ButtonBuilde
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { loadProjects } from './config.js';
-import { askCodex, createWorktree, worktreeStatus } from './agent.js';
+import { askCodex, createWorktree } from './agent.js';
 import { requireWorktreeInstructions } from './preflight.js';
+import { createStore } from './state.js';
+import { publishDraft, reviewSnapshot } from './publish.js';
+import { reusableWorktree } from './workspaces.js';
+import { createProgressLog } from './progress.js';
 
 for (const key of ['DISCORD_TOKEN', 'DISCORD_GUILD_ID', 'DISCORD_USER_ID']) {
   if (!process.env[key]) throw new Error(key + ' 설정이 필요합니다.');
@@ -14,79 +18,129 @@ const names = Object.keys(projects);
 if (!names.length || names.length > 25) throw new Error('프로젝트는 1~25개로 설정합니다.');
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 const pending = new Map();
-const history = new Map();
 const busy = new Set();
-function chunks(text) {
-  return String(text || '응답이 없습니다.').match(/[\s\S]{1,1700}/g) || [];
+const store = createStore(path.resolve('.state'));
+const button = (id, label, style = ButtonStyle.Primary) => new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
+const row = (...buttons) => new ActionRowBuilder().addComponents(...buttons);
+const safe = { parse: [] };
+async function sendResult(i, text, components = []) {
+  const parts = String(text || '응답이 없습니다.').match(/[\s\S]{1,1700}/g) || ['응답이 없습니다.'];
+  await i.editReply({ content: parts[0], components: parts.length === 1 ? components : [], allowedMentions: safe });
+  for (let n = 1; n < parts.length; n++) {
+    await i.followUp({ content: parts[n], components: n === parts.length - 1 ? components : [], allowedMentions: safe });
+  }
 }
-async function sendResult(interaction, text) {
-  const parts = chunks(text);
-  await interaction.editReply({ content: parts[0], components: [], allowedMentions: { parse: [] } });
-  for (const part of parts.slice(1)) await interaction.followUp({ content: part, allowedMentions: { parse: [] } });
+function remember(key, value) {
+  for (const [id, p] of pending) if (p.expires < Date.now()) pending.delete(id);
+  const id = randomUUID();
+  pending.set(id, { ...value, key, expires: Date.now() + 900000 });
+  return id;
 }
 client.once('clientReady', async () => {
-  await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN).post(
-    Routes.applicationGuildCommands(client.user.id, process.env.DISCORD_GUILD_ID),
-    { body: { name: 'project', description: '프로젝트에 질문하거나 수정안을 요청합니다', options: [
-      { name: 'name', description: '프로젝트', type: 3, required: true, choices: names.map((n) => ({ name: n, value: n })) },
-      { name: 'request', description: '요청 내용', type: 3, required: true, max_length: 1500 },
-      { name: 'mode', description: '작업 방식', type: 3, choices: [
-        { name: '조사·설명', value: 'investigate' }, { name: '수정안 준비', value: 'change' }] },
-    ] } });
-  console.log('Discord 연결 완료');
-});
-client.on('interactionCreate', async (i) => {
-  if (i.guildId !== process.env.DISCORD_GUILD_ID || i.user.id !== process.env.DISCORD_USER_ID) return;
   try {
+    await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN).post(
+      Routes.applicationGuildCommands(client.user.id, process.env.DISCORD_GUILD_ID),
+      { body: { name: 'project', description: '프로젝트에 질문하거나 수정안을 요청합니다', options: [
+        { name: 'name', description: '프로젝트', type: 3, required: true, choices: names.map(n => ({ name: n, value: n })) },
+        { name: 'request', description: '요청 내용', type: 3, required: true, max_length: 1500 },
+        { name: 'mode', description: '작업 방식', type: 3, choices: [
+          { name: '조사·설명', value: 'investigate' }, { name: '수정안 준비', value: 'change' }] },
+      ] } });
+    console.log('Discord 연결 완료');
+  } catch (e) { console.error('명령 등록 실패:', e.message); }
+});
+client.on('interactionCreate', async i => {
+  if (i.guildId !== process.env.DISCORD_GUILD_ID || i.user.id !== process.env.DISCORD_USER_ID) return;
+  const key = [i.guildId, i.channelId, i.user.id].join(':');
+  let locked = false;
+  try {
+    if (busy.has(key)) { await i.reply({ content: '이 대화의 작업이 진행 중입니다.', ephemeral: true }); return; }
     if (i.isButton() && i.customId.startsWith('project:')) {
       const [, action, id] = i.customId.split(':');
-      const item = pending.get(id);
-      if (!item || item.user !== i.user.id || item.channel !== i.channelId || item.expires < Date.now()) {
+      const p = pending.get(id);
+      if (!p || p.key !== key || p.expires < Date.now()) {
         await i.reply({ content: '요청이 만료되었습니다.', ephemeral: true }); return;
       }
+      if (!['change', 'publish', 'cancel'].includes(action)) return;
       pending.delete(id);
       if (action === 'cancel') { await i.update({ content: '취소했습니다.', components: [] }); return; }
-      if (busy.has(item.key)) { await i.reply({ content: '같은 프로젝트 작업이 진행 중입니다.', ephemeral: true }); return; }
-      busy.add(item.key);
-      try {
-        await i.update({ content: '로컬 수정안을 준비합니다.', components: [] });
-        await requireWorktreeInstructions(item.project);
-        const dir = await createWorktree(item.project.repository, path.resolve('.worktrees'));
-        const result = await askCodex(item.project, item.request, item.context, 'change', dir);
-        await sendResult(i, result + '\n작업 폴더: ' + dir + '\n변경 파일\n' + (await worktreeStatus(dir) || '없음'));
-        history.set(item.key, [...item.context, '요청: ' + item.request, result.slice(0, 3000)].slice(-12));
-      } finally { busy.delete(item.key); }
+      busy.add(key); locked = true;
+      await i.update({ content: action === 'change' ? '수정안을 준비합니다.' : '승인한 변경을 GitHub에 게시합니다.', components: [] });
+      if (action === 'publish') {
+        const result = await publishDraft({ directory: p.directory, title: p.title, body: p.body, requestId: id, fingerprint: p.fingerprint });
+        const saved = await store.load(p.stateKey);
+        await store.save(p.stateKey, { ...saved, worktree: null });
+        await sendResult(i, '이슈 ' + result.issue + '\n초안 PR ' + result.pr);
+        return;
+      }
+      await requireWorktreeInstructions(p.project);
+      const parent = path.resolve('.worktrees');
+      const saved = await store.load(p.stateKey);
+      const directory = await reusableWorktree(saved.worktree, parent, p.project.repository) ||
+        await createWorktree(p.project.repository, parent);
+      const progressLog = createProgressLog();
+      let lastProgress = 0;
+      const progress = (message) => {
+        const entries = progressLog.add(message);
+        if (Date.now() - lastProgress > 2500) {
+          lastProgress = Date.now();
+          i.editReply({ content: progressLog.format(), components: [] }).catch(() => {});
+        }
+        return entries;
+      };
+      const result = await askCodex(p.project, p.request, p.context, 'change', directory, progress);
+      const { status, fingerprint } = await reviewSnapshot(directory);
+      const state = await store.load(p.stateKey);
+      await store.save(p.stateKey, { ...state, turns: [...state.turns, { request: p.request, result }], worktree: directory });
+      if (!status) { await sendResult(i, progressLog.format() + '\n\n' + result + '\n변경 파일이 없습니다.'); return; }
+      if (!p.project.publishEnabled) {
+        await sendResult(i, progressLog.format() + '\n\n' + result + '\n변경 파일\n' + status + '\n작업 폴더: ' + directory + '\n이 프로젝트의 GitHub 게시는 비활성화되어 있습니다.');
+        return;
+      }
+      const title = p.request.replace(/[\r\n]/g, ' ').slice(0, 100);
+      const body = '## 요청\n' + p.request + '\n\n## 변경 및 검수\n' + result.slice(0, 12000);
+      const publishId = remember(key, { directory, title, body, fingerprint, project: p.project, stateKey: p.stateKey });
+      await sendResult(i, progressLog.format() + '\n\n' + result + '\n변경 파일\n' + status + '\n작업 폴더: ' + directory +
+        '\n게시 승인 시 커밋·푸시 후 이슈와 초안 PR을 생성합니다.', [
+        row(button('project:publish:' + publishId, '이슈·초안 PR 생성'), button('project:cancel:' + publishId, '게시 안 함', ButtonStyle.Secondary))
+      ]);
       return;
     }
     if (!i.isChatInputCommand() || i.commandName !== 'project') return;
     const name = i.options.getString('name', true), request = i.options.getString('request', true);
     const project = projects[name];
     if (!project) return;
-    const key = [i.guildId, i.channelId, i.user.id, name].join(':');
-    if (busy.has(key)) { await i.reply({ content: '작업이 진행 중입니다.', ephemeral: true }); return; }
-    const context = history.get(key) || [];
+    const state = await store.load(key + ':' + name);
+    const context = state.turns.map(t => '요청: ' + t.request + '\n응답: ' + t.result).slice(-12);
     if (i.options.getString('mode') === 'change') {
-      const id = randomUUID();
-      for (const [k, v] of pending) if (v.expires < Date.now()) pending.delete(k);
-      pending.set(id, { user: i.user.id, channel: i.channelId, project, request, context, key, expires: Date.now() + 900000 });
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('project:approve:' + id).setLabel('로컬 수정안 준비').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('project:cancel:' + id).setLabel('취소').setStyle(ButtonStyle.Secondary));
-      await i.reply({ content: name + ' 프로젝트에서 수정안을 준비합니다.\n' + request, components: [row], allowedMentions: { parse: [] } });
+      const id = remember(key, { project, request, context });
+      // 수정 결과도 프로젝트별 대화에 저장합니다.
+      pending.get(id).stateKey = key + ':' + name;
+      await i.reply({ content: name + ' 프로젝트 수정안을 준비합니다.\n' + request, allowedMentions: safe,
+        components: [row(button('project:change:' + id, '수정안 준비'), button('project:cancel:' + id, '취소', ButtonStyle.Secondary))] });
       return;
     }
-    busy.add(key);
-    try {
-      await i.deferReply();
-      const result = await askCodex(project, request, context);
-      await sendResult(i, result);
-      history.set(key, [...context, '요청: ' + request, result.slice(0, 3000)].slice(-12));
-    } finally { busy.delete(key); }
-  } catch (error) {
-    console.error(error.message);
-    const payload = { content: '작업을 완료하지 못했습니다. 설정과 봇 실행 터미널의 로그를 확인해 주세요.', components: [] };
-    if (i.deferred || i.replied) await i.editReply(payload).catch(() => {});
-    else await i.reply({ ...payload, ephemeral: true }).catch(() => {});
-  }
+    busy.add(key); locked = true;
+    await i.deferReply();
+    await i.editReply('관련 자료를 확인합니다.');
+    const progressLog = createProgressLog();
+    let last = 0;
+    const progress = (message) => {
+      progressLog.add(message);
+      if (Date.now() - last > 2500) {
+        last = Date.now();
+        i.editReply(progressLog.format()).catch(() => {});
+      }
+    };
+    const cwd = await reusableWorktree(state.worktree, path.resolve('.worktrees'), project.repository) || project.repository;
+    const result = await askCodex(project, request, context, 'investigate', cwd, progress);
+    await store.save(key + ':' + name, { ...state, turns: [...state.turns, { request, result: result.slice(0, 12000) }] });
+    await sendResult(i, progressLog.format() + (progressLog.format() ? '\n\n' : '') + result);
+  } catch (e) {
+    console.error('작업 실패:', e.message);
+    const message = '작업을 완료하지 못했습니다. 실행 컴퓨터의 로그를 확인해 주세요. 게시 중 실패했다면 GitHub의 브랜치·이슈·PR을 먼저 확인해 주세요.';
+    if (i.replied || i.deferred) await i.editReply({ content: message, components: [] }).catch(() => {});
+    else await i.reply({ content: message, ephemeral: true }).catch(() => {});
+  } finally { if (locked) busy.delete(key); }
 });
 await client.login(process.env.DISCORD_TOKEN);
